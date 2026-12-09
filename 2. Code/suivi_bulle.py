@@ -1,319 +1,381 @@
 # ============================================================
-# ÉTAPE 1 – Suivi d'UNE bulle étiquetée, de sa naissance à son arrivée à la surface
-#           (film 3000 images/s)
-#   1. vitesse   2. centre   3. barycentre   4. forces
-# Installation (1 fois) :
-#   pip install numpy opencv-python scikit-image scipy matplotlib pandas
+# PST – DÉTACHEMENT ET REMONTÉE D'UNE BULLE  (version 2 : après les TP 2 et 3)
+#
+# À partir d'une banque d'images de caméra rapide, ce script :
+#   ÉTAPE 1  lit le film choisi (cadence lue automatiquement dans le fichier .cihx)
+#   ÉTAPE 2  calcule le fond et repère TOUTES les bulles distinctes du film -> CATALOGUE
+#            (numéro, image de début x, image de fin y, trajectoire de chaque bulle)
+#   ÉTAPE 3  choisit une bulle (automatiquement ou par son numéro) et sa séquence d'images x -> y
+#   ÉTAPE 4  trace son contour précis sur chaque image (programmation dynamique, méthode du TP 2)
+#   ÉTAPE 5  mesure barycentre, centre, taille, forme, VITESSE et accélération
+#   ÉTAPE 6  calcule les FORCES (Archimède, traînée, inertie, force latérale) et les nombres sans dimension
+#   ÉTAPE 7  produit les figures, le contrôle visuel (planche + vidéo) et la séquence d'images
+#   ÉTAPE 8  statistiques sur toutes les bulles : détachement (fréquence, taille), vitesse de montée
+#
+# Installation (une fois) :  pip install numpy opencv-python scikit-image scipy matplotlib pandas
+# Lancement :                python suivi_bulle.py          (≈ 1 à 3 minutes selon le film)
+# Les fonctions sont dans outils_bulles.py (même dossier).
 # ============================================================
-import os, glob
-import numpy as np, cv2, pandas as pd
+import os, sys, json
+import numpy as np, pandas as pd, cv2
+import matplotlib
 import matplotlib.pyplot as plt
-from scipy import ndimage as ndi
-from scipy.ndimage import map_coordinates, median_filter, gaussian_filter1d
-from scipy.signal import savgol_filter
-from skimage import measure
-from skimage.morphology import convex_hull_image
+
+ICI = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ICI)
+from outils_bulles import *
 
 # ------------------------------------------------------------
-# 1) PARAMÈTRES À MODIFIER
+# PARAMÈTRES À MODIFIER
 # ------------------------------------------------------------
-BASE   = "/Users/linopertusa/Desktop/CentraleSupelec/3. Cours/4. Projet Scientifique Transversal/Projet python/1. Photos"
-FILM   = "bulles 3000_C001H001S0001_S1"
-FPS    = 3000                 # images par seconde (cf. fichier .cihx)
+PHOTOS = os.path.join(ICI, "..", "1. Photos")     # dossier contenant TP2/ et TP3/
 
-# --- ÉTIQUETTE : la bulle suivie ---
-# Naissance : une bulle accrochée au pied de la pierre (~x=665, y=805) fusionne avec celle du dessus
-# (images ~78-84), puis la bulle formée se détache (image ~90). On la suit ensuite jusqu'à la surface.
-IMAGE0 = 90                   # image de départ (détachement achevé)
-X0, Y0 = 673, 776             # position (pixels) de la bulle sur IMAGE0
-REINIT = 240                  # image où le contour est reconstruit à neuf (la bulle s'est aplatie en "lentille")
-PHASE3 = 294                  # à partir d'ici : bord haut clair sur fond clair -> gradient « passe-bande » (voir gradient_fin)
-IMAGE_FIN = 392               # la bulle touche la mousse vers 393 puis s'y fond : le suivi s'arrête avant
+EXPERIENCE = "TP3_huile"     # "TP3_huile", "TP2_3000" ou "TP2_2000" (voir le dictionnaire ci-dessous)
+BULLE = "auto"               # "auto" = la bulle suivie sur la plus grande hauteur ;
+                             # un numéro du catalogue (ex. 4) ; ou (image, x, y) pour désigner une bulle à la main
+IMAGE_DEBUT = None           # pour restreindre la séquence (ex. 150) ; None = toute la vie de la bulle
+IMAGE_FIN = None             # ex. 400 ; None = jusqu'à la perte de la bulle (interface, mousse, sortie)
+ENREGISTRER_SEQUENCE = True  # une image PNG par photo (contour + barycentre) dans le dossier « sequence »
+AFFICHER = False             # True pour ouvrir les figures à l'écran (Jupyter / Spyder)
 
-# --- ÉCHELLE : à renseigner pour avoir des mm, m/s et des forces ---
-MM_PAR_PIXEL = None           # ex. 0.05 (None => résultats en pixels, pas de forces)
+# Description des films. Pour un nouveau film : copier une entrée et l'adapter.
+#   zone        : (x1, x2, y1, y2) rectangle étudié, en pixels (exclut la mousse, le ciel, les bords de cuve)
+#   liquide     : liquide où monte la bulle (clés de LIQUIDES dans outils_bulles.py)
+#   liquide_haut, interface_y : 2e liquide au-dessus de l'interface (TP 3 : huile d'olive), position de l'interface
+#   mm_par_px   : ÉCHELLE. None = inconnue -> estimation indicative à partir de la vitesse (voir README)
+#   gx          : grandissement horizontal dû à la paroi courbe remplie de liquide (1 = aucun ; jusqu'à ≈ 1,33
+#                 pour une bouteille cylindrique pleine d'eau vue de loin). À mesurer avec un objet connu.
+#   y_buse      : ordonnée de la sortie d'air (pour repérer les bulles qui naissent à la buse)
+EXPERIENCES = {
+    "TP3_huile": dict(dossier="TP3/bulles 2000 avec huile pression 7 v2_C001H001S0001_S1",
+                      zone=(520, 820, 420, 1000), liquide="eau", liquide_haut="huile_olive", interface_y=645,
+                      nom_interface="interface eau / huile",
+                      mm_par_px=None, gx=1.0, y_buse=945,
+                      description="Bouteille eau + couche d'huile d'olive, air injecté par un tube recourbé, 2000 im/s"),
+    "TP2_3000": dict(dossier="TP2/bulles 3000_C001H001S0001_S1",
+                     zone=(0, 1024, 330, 1000), liquide="eau", liquide_haut=None, interface_y=395,
+                     nom_interface="bas de la mousse", mm_par_px=None, gx=1.0, y_buse=None,
+                     bulle_ref=(90, 673, 776),   # bulle étudiée au TP 2 (image, x, y)
+                     description="Essaim de bulles (pierre poreuse) dans l'eau, mousse en surface, 3000 im/s"),
+    "TP2_2000": dict(dossier="TP2/bulles 2000_C001H001S0001_S1",
+                     zone=(0, 1024, 330, 1000), liquide="eau", liquide_haut=None, interface_y=395,
+                     nom_interface="bas de la mousse", mm_par_px=None, gx=1.0, y_buse=None,
+                     description="Essaim de bulles (pierre poreuse) dans l'eau, 2000 im/s"),
+}
+CA = 0.5                     # coefficient de masse ajoutée (0,5 = sphère ; davantage pour une bulle aplatie)
+SYSTEME = "contamine"        # modèle de traînée de Tomiyama : "contamine" (eau du robinet) ou "pur"
 
-# --- LIQUIDE (à confirmer !) ---
-RHO_L = 998.0                 # masse volumique [kg/m³]  (eau 20 °C ; eau/glycérine 50 %v ≈ 1130)
-MU_L  = 1.0e-3                # viscosité dynamique [Pa·s] (eau ≈ 1e-3 ; eau/glycérine 50 %v ≈ 6e-3)
-SIGMA = 0.072                 # tension de surface [N/m]
-RHO_G = 1.2                   # masse volumique de l'air [kg/m³]
-G     = 9.81
-CA    = 0.6                   # coefficient de masse ajoutée (0,5 = sphère ; plus pour une bulle aplatie)
+# Raccourci en ligne de commande :  python suivi_bulle.py TP2_3000      ou   python suivi_bulle.py TP3_huile 4
+#                                   python suivi_bulle.py TP2_3000 90,673,776   (bulle désignée par image,x,y)
+if len(sys.argv) > 1:
+    EXPERIENCE = sys.argv[1]
+if len(sys.argv) > 2:
+    BULLE = tuple(int(v) for v in sys.argv[2].split(",")) if "," in sys.argv[2] else \
+        (sys.argv[2] if sys.argv[2] == "auto" else int(sys.argv[2]))
 
-SORTIE = os.path.join(BASE, "..", "2. Code", "resultats_bulle")
+# ------------------------------------------------------------
+# ÉTAPE 1 – LE FILM
+# ------------------------------------------------------------
+if not AFFICHER:
+    matplotlib.use("Agg")
+E = EXPERIENCES[EXPERIENCE]
+film = Film(os.path.join(PHOTOS, E["dossier"]))
+FPS = film.fps or 2000
+zone = E["zone"]
+liq = LIQUIDES[E["liquide"]]
+SORTIE = os.path.join(ICI, "resultats", EXPERIENCE)
 os.makedirs(SORTIE, exist_ok=True)
+print(f"ÉTAPE 1 – {EXPERIENCE} : {film.n_images} images, {FPS} images/s "
+      f"(Δt = {1000 / FPS:.2f} ms, exposition 1/{film.obturation} s)")
+
+
+def montrer(fig, nom):
+    fig.savefig(os.path.join(SORTIE, nom), dpi=150, bbox_inches="tight")
+    plt.show() if AFFICHER else plt.close(fig)
+
 
 # ------------------------------------------------------------
-# 2) OUTILS D'IMAGE
+# ÉTAPE 2 – FOND + CATALOGUE DE TOUTES LES BULLES DISTINCTES
 # ------------------------------------------------------------
-def lire(n):
-    """Lit l'image n (12 bits) et la convertit en nombres entre 0 et 1."""
-    f = glob.glob(f"{BASE}/{FILM}/*{n:06d}.tif")[0]
-    return cv2.imread(f, cv2.IMREAD_UNCHANGED).astype(np.float32) / 65520
+print("ÉTAPE 2 – Fond et catalogue des bulles (≈ 20-40 s)…")
+fond = calculer_fond(film, zone)
+points, catalogue = construire_catalogue(film, fond, zone)
+if len(catalogue) == 0:
+    sys.exit("Aucune bulle distincte trouvée : vérifier la zone d'étude.")
+points.to_csv(os.path.join(SORTIE, "catalogue_points.csv"), index=False)
+catalogue.round(2).to_csv(os.path.join(SORTIE, "catalogue_bulles.csv"), index=False)
+print(f"   {len(catalogue)} bulles distinctes suivies sur au moins 15 images :")
+print(catalogue[["bulle", "image_debut", "image_fin", "n_images", "montee_px", "vitesse_moy_px_s", "d_eq_px"]]
+      .round(1).to_string(index=False))
 
-def normalise(im, cx, cy):
-    """Corrige les variations d'éclairage : fond clair local ramené à ~1."""
-    x1, y1 = max(int(cx) - 130, 0), max(int(cy) - 130, 0)
-    return im / np.percentile(im[y1:y1 + 260, x1:x1 + 260], 92)
-
-def gradient(imn):
-    """Force des bords (là où l'image change vite = contour de la bulle)."""
-    s = cv2.GaussianBlur(imn, (0, 0), 1.0)
-    return np.hypot(cv2.Sobel(s, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(s, cv2.CV_32F, 0, 1, ksize=3))
-
-def gradient_fin(imn):
-    """Gradient « passe-bande » : ne garde que les bords FINS (la bulle) et supprime les transitions larges
-    (halos flous des bulles voisines). C'est ce qui permet de suivre le bord haut clair sur fond clair."""
-    bp = cv2.GaussianBlur(imn, (0, 0), 0.8) - cv2.GaussianBlur(imn, (0, 0), 3.0)
-    return np.hypot(cv2.Sobel(bp, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(bp, cv2.CV_32F, 0, 1, ksize=3))
-
-H = 70   # demi-taille de la zone de recherche pour (ré)initialiser le contour (px)
-
-def contour_initial(im, cx, cy):
-    """Contour de la bulle à partir de l'anneau de bords nets (valable bulle claire ou sombre)."""
-    x1, y1 = int(cx) - H, int(cy) - H
-    roi = im[y1:y1 + 2 * H, x1:x1 + 2 * H]; roi = roi / np.percentile(roi, 92)
-    g = cv2.GaussianBlur(gradient(roi), (0, 0), 1.5)
-    yy, xx = np.mgrid[:2 * H, :2 * H]
-    g99 = np.percentile(g[np.hypot(xx - H, yy - H) < 40], 99)
-    for TH in (0.35, 0.42, 0.28, 0.5, 0.2):                  # on essaie plusieurs seuils
-        ed = (g > TH * g99).astype(np.uint8)
-        ed = cv2.morphologyEx(ed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-        lab = measure.label(ndi.binary_fill_holes(ed > 0))   # on remplit l'anneau fermé
-        cand = [r for r in measure.regionprops(lab) if r.area > 300]
-        if not cand: continue
-        r = min(cand, key=lambda r: np.hypot(r.centroid[1] - H, r.centroid[0] - H))
-        mk = cv2.morphologyEx((lab == r.label).astype(np.uint8), cv2.MORPH_OPEN,
-                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 0
-        if mk.sum() == 0: continue
-        F = np.zeros(im.shape, bool); F[y1:y1 + 2 * H, x1:x1 + 2 * H] = convex_hull_image(mk)
-        return F
-    raise RuntimeError("Bulle introuvable : vérifier X0, Y0 / REINIT")
-
-def _polaire(mk, nth, rmax):
-    cy, cx = ndi.center_of_mass(mk)
-    th = np.linspace(0, 2 * np.pi, nth, endpoint=False); rr = np.arange(0, rmax, 0.5)
-    X = cx + np.outer(np.cos(th), rr); Y = cy + np.outer(np.sin(th), rr)
-    dedans = map_coordinates(mk.astype(float), [Y, X], order=1) > 0.5
-    R = np.array([rr[d].max() if d.any() else 0 for d in dedans])
-    return cx, cy, th, rr, X, Y, R
-
-def _polygone(shape, cx, cy, th, Rn):
-    poly = np.stack([cx + Rn * np.cos(th), cy + Rn * np.sin(th)], 1)
-    out = np.zeros(shape, np.uint8); cv2.fillPoly(out, [np.round(poly).astype(np.int32)], 1)
-    return out > 0
-
-def recaler_phase1(mk, g, bas=5, haut=5, nth=240, rmax=140):
-    """Phase 1 (bulle qui se détache et s'arrondit, fond sombre puis clair).
-    Chaque point du contour est recalé sur le bord net le plus proche (±5 px) ;
-    s'il n'y a pas de bord net (clair sur clair), il ne bouge pas."""
-    cx, cy, th, rr, X, Y, R = _polaire(mk, nth, rmax)
-    Gr = map_coordinates(g, [Y, X], order=1)
-    seuil = 0.35 * np.median(Gr[np.arange(nth), np.clip((R / 0.5).astype(int), 0, len(rr) - 1)])
-    Rn = R.copy()
-    for i in range(nth):
-        sel = (rr >= R[i] - bas) & (rr <= R[i] + haut)
-        j = np.argmax(Gr[i, sel] * np.exp(-0.5 * ((rr[sel] - R[i]) / 3.0) ** 2))   # reste proche de la position précédente
-        if Gr[i, sel][j] > seuil: Rn[i] = rr[sel][j]
-    Rn = gaussian_filter1d(median_filter(Rn, size=11, mode="wrap"), 3, mode="wrap")
-    return _polygone(mk.shape, cx, cy, th, Rn)
-
-def recaler_phase2(mk, g, bas=5, haut=4, nth=240, rmax=110):
-    """Phase 2 (bulle aplatie en lentille, fond clair) : recalage sur le pic de gradient (±5 px)."""
-    cx, cy, th, rr, X, Y, R = _polaire(mk, nth, rmax)
-    Gr = map_coordinates(g, [Y, X], order=1); Rn = R.copy()
-    for i in range(nth):
-        sel = (rr >= R[i] - bas) & (rr <= R[i] + haut)
-        Rn[i] = rr[sel][np.argmax(Gr[i, sel] * (1 + 0.05 * (rr[sel] - R[i])))]
-    Rn = gaussian_filter1d(median_filter(Rn, size=11, mode="wrap"), 3, mode="wrap")
-    return _polygone(mk.shape, cx, cy, th, Rn)
-
-def contour_optimal(mk, g, W=14, Win=None, Wout=None, nth=360, mu=0.35, out_bias=0.35, seuil_bord=0.45, run=15):
-    """FINITION PRÉCISE du contour, par programmation dynamique.
-    1) Pour chacun des 360 angles autour de la bulle, on choisit le rayon (à ±W px du contour approximatif)
-       qui maximise la netteté du bord, sous la contrainte que le contour reste continu
-       (le rayon ne peut pas sauter d'un angle à l'autre) et avec une légère préférence pour le bord extérieur.
-       Un halo flou voisin ne peut donc plus créer de « bosse ».
-    2) On ne garde que les points réellement appuyés sur un bord net, sur au moins  angles consécutifs ;
-       le contour est refermé à partir de ces seuls points (utile quand la bulle sombre se confond avec un fond sombre,
-       où aucun bord n'existe : le contour relie alors directement les deux portions de bord visibles)."""
-    Win = W if Win is None else Win; Wout = W if Wout is None else Wout     # fenêtre de recherche vers l'intérieur / l'extérieur
-    cx, cy, th, rr, X, Y, R = _polaire(mk, nth, 170)
-    R = median_filter(R, size=9, mode="wrap").astype(float)
-    d = np.arange(-Win, Wout + 0.01, 0.5); K = len(d)
-    Xs = cx + np.cos(th)[:, None] * (R[:, None] + d[None, :]); Ys = cy + np.sin(th)[:, None] * (R[:, None] + d[None, :])
-    Gs = map_coordinates(g, [Ys, Xs], order=1)
-    z = int(round(Win / 0.5)); Gs = Gs / np.median(Gs[:, max(z - 4, 0):z + 5])
-    cout = -Gs - out_bias * (d[None, :] / W)                     # on veut un bord net, de préférence extérieur
-    C = np.tile(cout, (3, 1)); N = len(C)                        # 3 tours pour que le contour se referme
-    acc = np.zeros_like(C); retour = np.zeros(C.shape, np.int16); acc[0] = C[0]
-    for i in range(1, N):
-        meilleur = np.full(K, 1e9); arg = np.zeros(K, np.int16)
-        for dk in range(-2, 3):                                  # le rayon varie d'au plus 1 px par angle
-            sh = np.full(K, 1e9)
-            if dk < 0: sh[:dk] = acc[i - 1][-dk:]
-            elif dk > 0: sh[dk:] = acc[i - 1][:-dk]
-            else: sh = acc[i - 1].copy()
-            sh = sh + mu * abs(dk); m = sh < meilleur; meilleur[m] = sh[m]; arg[m] = dk
-        acc[i] = meilleur + C[i]; retour[i] = arg
-    k = int(np.argmin(acc[-1])); chemin = np.zeros(N, int); chemin[-1] = k
-    for i in range(N - 1, 0, -1):
-        chemin[i - 1] = k - retour[i][k]; k = chemin[i - 1]
-    chemin = chemin[nth:2 * nth]
-    Rn = gaussian_filter1d(R + d[chemin], 1.0, mode="wrap")
-    force = Gs[np.arange(nth), chemin]                           # netteté du bord choisi, pour chaque angle
-    ok = (force > seuil_bord) | (ndi.uniform_filter1d(force, 11, mode="wrap") > 1.2 * seuil_bord)
-    ok = ndi.binary_opening(np.tile(ok, 3), structure=np.ones(run))[nth:2 * nth]
-    if ok.sum() < 60: ok[:] = True                               # sécurité : trop peu de bord net -> on garde tout
-    pts = np.stack([cx + Rn[ok] * np.cos(th[ok]), cy + Rn[ok] * np.sin(th[ok])], 1)
-    out = np.zeros(mk.shape, np.uint8); cv2.fillPoly(out, [cv2.convexHull(np.round(pts).astype(np.int32))], 1)
-    return out > 0
-
-def finition(M, g, **kw):
-    """Contour final précis (utilisé pour toutes les mesures)."""
-    F = contour_optimal(M, g, **kw)
-    return cv2.morphologyEx(F.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) > 0
+# Figure du catalogue : trajectoires sur une image du film + hauteur en fonction du temps
+fig, ax = plt.subplots(1, 2, figsize=(15, 7), gridspec_kw=dict(width_ratios=[1, 1.4]))
+x1, x2, y1, y2 = zone
+ax[0].imshow(film.brute(1), cmap="gray", vmin=0, vmax=np.percentile(film.brute(1), 99.5))
+couleurs = plt.cm.tab20(np.linspace(0, 1, max(len(catalogue), 2)))
+for (b, g), c in zip(points.groupby("bulle"), couleurs):
+    ax[0].plot(g.x, g.y, ".", ms=1.5, color=c)
+    ax[0].text(g.x.iloc[-1], g.y.iloc[-1] - 8, str(b), color=c, fontsize=9, weight="bold")
+    ax[1].plot(g.image / FPS * 1000, g.y, ".", ms=2, color=c)
+    ax[1].text(g.image.iloc[0] / FPS * 1000, g.y.iloc[0] + 12, str(b), color=c, fontsize=9, weight="bold")
+ax[0].add_patch(plt.Rectangle((x1, y1), x2 - x1, y2 - y1, fill=False, ec="yellow", ls="--"))
+ax[0].set(title="Catalogue : trajectoires des bulles distinctes (numéros)", xlim=(max(x1 - 60, 0), min(x2 + 60, 1024)),
+          ylim=(min(y2 + 20, 1024), max(y1 - 60, 0)))
+if E["interface_y"]:
+    ax[1].axhline(E["interface_y"], color="k", lw=1)
+    ax[1].text(0, E["interface_y"] - 5, E.get("nom_interface", "interface"), fontsize=9)
+ax[1].invert_yaxis()
+ax[1].set(title="Hauteur de chaque bulle au cours du temps", xlabel="temps [ms]", ylabel="y [px] (haut de l'image en haut)")
+ax[1].grid(alpha=.3)
+montrer(fig, "catalogue_bulles.png")
 
 # ------------------------------------------------------------
-# 3) SUIVI : on décale le contour précédent (corrélation d'image), puis on le recale sur le bord
-#    (M = contour de suivi approximatif ; F = contour final précis, utilisé pour toutes les mesures)
+# ÉTAPE 3 – CHOIX DE LA BULLE ET DE SA SÉQUENCE D'IMAGES
 # ------------------------------------------------------------
-print("Suivi de la bulle…")
-im = lire(IMAGE0)
-M = contour_initial(im, X0, Y0)
-prev = cv2.GaussianBlur(normalise(im, X0, Y0), (0, 0), 1.0)
-masques, phase = {IMAGE0: finition(M, gradient(normalise(im, X0, Y0)))}, {IMAGE0: 1}
-Fprec = masques[IMAGE0]
-for n in range(IMAGE0 + 1, IMAGE_FIN + 1):
-    im = lire(n); ys, xs = np.nonzero(Fprec if n >= PHASE3 else M)
-    imn = normalise(im, xs.mean(), ys.mean()); ims = cv2.GaussianBlur(imn, (0, 0), 1.0)
-    a, b, c, d = xs.min() - 10, xs.max() + 10, ys.min() - 10, ys.max() + 10
-    s = 14                                                        # recherche à ±14 px
-    res = cv2.matchTemplate(ims[c - s:d + s, a - s:b + s], prev[c:d, a:b], cv2.TM_CCOEFF_NORMED)
-    loc = cv2.minMaxLoc(res)[3]; dx, dy = loc[0] - s, loc[1] - s
-    Ms = np.roll(np.roll(Fprec if n >= PHASE3 else M, dy, 0), dx, 1)
-    if n >= PHASE3:                                               # phase 3 : on repart du contour fini à chaque image
-        Fprec = finition(Ms, gradient_fin(imn), W=12, Win=6, Wout=12, out_bias=0.4)
-        masques[n] = Fprec; phase[n] = 3; prev = ims
-        continue
-    if n < REINIT:
-        M = recaler_phase1(Ms, gradient(imn)); phase[n] = 1
-    else:
-        if n == REINIT:                                           # contour reconstruit à neuf sur la "lentille"
-            ys, xs = np.nonzero(Ms); M = contour_initial(im, xs.mean(), ys.mean())
-        else:
-            M = recaler_phase2(Ms, gradient(imn))
-        phase[n] = 2
-    Fprec = masques[n] = finition(M, gradient(imn)); prev = ims
-
-# ------------------------------------------------------------
-# 4) MESURES : centre, barycentre, axes, aire
-# ------------------------------------------------------------
-lignes = []
-for n, M in masques.items():
-    r = measure.regionprops(M.astype(np.uint8))[0]
-    ys, xs = np.nonzero(M)
-    lignes.append(dict(image=n, phase=phase[n], t_s=(n - IMAGE0) / FPS,
-        x_bary=r.centroid[1], y_bary=r.centroid[0],                       # BARYCENTRE (centre de masse de la surface)
-        x_centre=(xs.min() + xs.max()) / 2, y_centre=(ys.min() + ys.max()) / 2,   # CENTRE (milieu de la boîte englobante)
-        aire_px2=r.area, grand_axe_px=r.axis_major_length, petit_axe_px=r.axis_minor_length,
-        angle_rad=r.orientation))
-t = pd.DataFrame(lignes)
-s_mm = MM_PAR_PIXEL if MM_PAR_PIXEL else 1.0
-u = "mm" if MM_PAR_PIXEL else "px"
-for c in ("x_bary", "y_bary", "x_centre", "y_centre"):
-    t[c + "_u"] = t[c] * s_mm
-t["ecart_centre_bary_u"] = np.hypot(t.x_bary_u - t.x_centre_u, t.y_bary_u - t.y_centre_u)
-t["ratio_axes"] = t.grand_axe_px / t.petit_axe_px                        # déformation (1 = rond)
-
-# ------------------------------------------------------------
-# 5) VITESSE ET ACCÉLÉRATION (dérivées lissées, Δt = 1/FPS)
-#    calculées séparément pour chaque phase (le contour est reconstruit à REINIT : saut de barycentre possible)
-# ------------------------------------------------------------
-dt = 1 / FPS
-def derive(col, k):
-    out = np.zeros(len(t))
-    for p in t.phase.unique():
-        i = (t.phase == p).values
-        fen = min(21, (i.sum() // 2) * 2 - 1)
-        out[i] = savgol_filter(t.loc[i, col], fen, 3, deriv=k, delta=dt)
-    return out
-t["vx_u"] = derive("x_bary_u", 1)
-t["vy_u"] = -derive("y_bary_u", 1)               # axe image vers le bas -> on inverse : montée > 0
-t["v_u"] = np.hypot(t.vx_u, t.vy_u)
-t["ay_u"] = -derive("y_bary_u", 2)
-
-# ------------------------------------------------------------
-# 6) FORCES (nécessite l'échelle MM_PAR_PIXEL)
-# ------------------------------------------------------------
-if MM_PAR_PIXEL:
-    m = MM_PAR_PIXEL * 1e-3                                              # m par pixel
-    A = t.grand_axe_px * m; B = t.petit_axe_px * m                       # axes [m]
-    V = np.pi / 6 * A**2 * B                                             # volume : sphéroïde aplati (2 grands axes = A, 1 petit = B)
-    S = t.aire_px2 * m**2                                                # surface projetée [m²]
-    v = t.v_u * 1e-3; vy = t.vy_u * 1e-3; ay = t.ay_u * 1e-3
-    deq = (6 * V / np.pi) ** (1 / 3)                                     # diamètre équivalent [m]
-    t["V_mm3"] = V * 1e9; t["d_eq_mm"] = deq * 1e3
-    t["F_poids_uN"]      = -RHO_G * V * G * 1e6                          # poids (vers le bas, négligeable)
-    t["F_archimede_uN"]  = RHO_L * V * G * 1e6                           # poussée d'Archimède (vers le haut)
-    t["F_inertie_uN"]    = (RHO_G + CA * RHO_L) * V * ay * 1e6           # (masse + masse ajoutée) × accélération
-    t["F_trainee_uN"]    = t.F_archimede_uN + t.F_poids_uN - t.F_inertie_uN   # traînée DÉDUITE (bilan vertical)
-    t["Cd"]  = 2 * t.F_trainee_uN * 1e-6 / (RHO_L * S * np.maximum(vy, 1e-6) ** 2)
-    t["Re"]  = RHO_L * v * deq / MU_L                                    # Reynolds : inertie / viscosité
-    t["Eo"]  = (RHO_L - RHO_G) * G * deq**2 / SIGMA                      # Eötvös : gravité / tension de surface
-t.to_csv(os.path.join(SORTIE, "suivi_bulle.csv"), index=False)
-
-# ------------------------------------------------------------
-# 7) GRAPHIQUES
-# ------------------------------------------------------------
-tm = t.t_s * 1000
-seps = [t.loc[t.phase == p, "t_s"].min() * 1000 for p in (2, 3)]        # instants de changement de méthode de contour
-fig, ax = plt.subplots(2, 3, figsize=(16, 8))
-ax[0, 0].plot(t.x_bary_u, -t.y_bary_u, "o-", ms=3, label="barycentre")
-ax[0, 0].plot(t.x_centre_u, -t.y_centre_u, "s--", ms=3, label="centre (boîte)")
-ax[0, 0].set(title="Trajectoire", xlabel=f"x [{u}]", ylabel=f"-y [{u}] (haut = montée)"); ax[0, 0].legend(); ax[0, 0].axis("equal")
-ax[0, 1].plot(tm, t.vy_u, label="vitesse verticale (montée)"); ax[0, 1].plot(tm, t.vx_u, label="vitesse horizontale")
-ax[0, 1].plot(tm, t.v_u, "k", label="norme |v|"); ax[0, 1].set(title="Vitesse", xlabel="temps [ms]", ylabel=f"[{u}/s]"); ax[0, 1].legend()
-ax[0, 2].plot(tm, t.ay_u); ax[0, 2].set(title="Accélération verticale", xlabel="temps [ms]", ylabel=f"[{u}/s²]")
-ax[1, 0].plot(tm, t.ecart_centre_bary_u); ax[1, 0].set(title="Écart centre ↔ barycentre", xlabel="temps [ms]", ylabel=f"[{u}]")
-ax[1, 1].plot(tm, t.ratio_axes); ax[1, 1].set(title="Déformation : grand axe / petit axe", xlabel="temps [ms]")
-if MM_PAR_PIXEL:
-    for col, lab in (("F_archimede_uN", "Archimède"), ("F_trainee_uN", "Traînée (déduite)"), ("F_inertie_uN", "Inertie")):
-        ax[1, 2].plot(tm, t[col], label=lab)
-    ax[1, 2].set(title="Forces verticales", xlabel="temps [ms]", ylabel="[µN]"); ax[1, 2].legend()
+if isinstance(BULLE, tuple):             # bulle désignée à la main (image, x, y) : départ par la méthode du TP 2
+    n0, x0, y0 = BULLE
+    M0 = masque_depuis_point(film, fond, zone, n0, x0, y0)
+    num, n_min, n_max = 0, 1, film.n_images
 else:
-    ax[1, 2].text(.5, .5, "Renseigner MM_PAR_PIXEL\npour calculer les forces", ha="center", va="center"); ax[1, 2].axis("off")
+    num = choisir_bulle(catalogue, points, BULLE)
+    n0, M0 = masque_depuis_catalogue(film, fond, zone, points, num)
+if num:
+    ligne_cat = catalogue[catalogue.bulle == num].iloc[0]
+    # on autorise un peu de marge avant / après ce que le catalogue a vu (le suivi précis va plus loin)
+    n_min, n_max = max(1, ligne_cat.image_debut - 40), min(film.n_images, ligne_cat.image_fin + 40)
+n_min = max(n_min, IMAGE_DEBUT or 1)
+n_max = min(n_max, IMAGE_FIN or film.n_images)
+nom_bulle = f"bulle_{num:02d}" if num else f"bulle_image{n0}"
+DOSSIER = os.path.join(SORTIE, nom_bulle)
+os.makedirs(DOSSIER, exist_ok=True)
+print(f"ÉTAPE 3 – Bulle choisie : n° {num} (départ image {n0}), séquence autorisée images {n_min} -> {n_max}")
+
+# ------------------------------------------------------------
+# ÉTAPE 4 – CONTOUR PRÉCIS SUR CHAQUE IMAGE
+# ------------------------------------------------------------
+print("ÉTAPE 4 – Contour précis image par image…")
+masques = suivre_bulle_precis(film, fond, zone, n0, M0, n_min, n_max, interface_y=E["interface_y"],
+                              log=print)
+IMAGE0 = min(masques)
+print(f"   suivie de l'image {IMAGE0} à l'image {max(masques)} ({len(masques)} images, "
+      f"{(max(masques) - IMAGE0) / FPS * 1000:.1f} ms)")
+
+# ------------------------------------------------------------
+# ÉTAPE 5 – MESURES ET VITESSES
+# ------------------------------------------------------------
+t = mesurer(masques, FPS, IMAGE0, gx=E["gx"])
+corr = deplacements_correlation(film, fond, zone, masques)          # vitesse fine par corrélation d'image
+t = vitesses(t, FPS, corr=corr, gx=E["gx"])
+libre, U_px, dU_px = montee_libre(t)
+t["montee_libre"] = libre
+d_px = t.loc[libre, "d_eq_px"].median() if libre.any() else t.d_eq_px.median()
+bruit_avant = np.nanstd(np.diff(t.vy_barycentre_seul_px_s[libre])) if libre.any() else np.nan
+bruit_apres = np.nanstd(np.diff(t.vy_px_s[libre])) if libre.any() else np.nan
+print(f"ÉTAPE 5 – Montée {t.y_bary.iloc[0] - t.y_bary.iloc[-1]:.0f} px, dérive {t.x_reel.iloc[-1] - t.x_reel.iloc[0]:+.0f} px ; "
+      f"montée libre à partir de {t.t_ms[libre].min():.1f} ms : vitesse moyenne {U_px:.0f} px/s "
+      f"(oscillations ± {dU_px:.0f} px/s) ; diamètre équivalent ≈ {d_px:.1f} px")
+print(f"   bruit image à image de la vitesse : {bruit_avant:.0f} px/s (barycentre seul) -> {bruit_apres:.0f} px/s (fusion)")
+
+# ------------------------------------------------------------
+# ÉTAPE 6 – ÉCHELLE, FORCES, NOMBRES SANS DIMENSION
+# ------------------------------------------------------------
+echelle = E["mm_par_px"]
+echelle_estimee = echelle is None
+if echelle_estimee:
+    e_cont = estimer_echelle(U_px, d_px, liq, "tomiyama_contamine")
+    e_pur = estimer_echelle(U_px, d_px, liq, "mendelson")
+    echelle = e_cont
+    print(f"ÉTAPE 6 – ⚠ Échelle inconnue. ESTIMATION à partir de la vitesse : {e_cont:.4f} mm/px (Tomiyama) / "
+          f"{e_pur:.4f} mm/px (Mendelson), incertitude ≥ ±20 %. À remplacer par une mesure !")
+else:
+    e_cont = e_pur = echelle
+    print(f"ÉTAPE 6 – Échelle mesurée : {echelle} mm/px")
+if echelle is None or not np.isfinite(echelle):
+    echelle = next((e for e in (e_cont, e_pur) if np.isfinite(e)), None)
+    if echelle is None:
+        sys.exit("Échelle impossible à estimer (vitesse hors des modèles) : renseigner mm_par_px pour ce film.")
+t = forces(t, echelle, liq, CA=CA, systeme=SYSTEME)
+t.round(5).to_csv(os.path.join(DOSSIER, "suivi_bulle.csv"), index=False)
+
+R = t[t.montee_libre] if t.montee_libre.any() else t
+d_m = R.d_eq_mm.mean() * 1e-3
+U_ms = U_px * echelle * 1e-3
+modeles = vitesse_terminale_modeles(d_m, liq)
+bilan = dict(
+    experience=EXPERIENCE, bulle=num, image_debut=int(IMAGE0), image_fin=int(max(masques)), n_images=len(masques),
+    duree_ms=(max(masques) - IMAGE0) / FPS * 1000, fps=FPS,
+    echelle_mm_par_px=echelle, echelle_estimee=echelle_estimee, echelle_min_max=[e_cont, e_pur],
+    liquide=liq["nom"], vitesse_montee_libre_px_s=U_px, oscillation_px_s=dU_px, vitesse_montee_libre_m_s=U_ms,
+    debut_montee_libre_ms=float(t.t_ms[libre].min()) if libre.any() else None,
+    bruit_vitesse_barycentre_seul_px_s=bruit_avant, bruit_vitesse_fusion_px_s=bruit_apres,
+    d_eq_px=d_px, d_eq_mm=d_m * 1e3, rapport_axes_moyen=R.rapport_axes.mean(),
+    ecart_centre_bary_moy_px=t.ecart_centre_bary_px.mean(),
+    ecart_centre_bary_pct=100 * t.ecart_centre_bary_px.mean() / t.grand_axe_px.mean(),
+    Re=R.Re.mean(), Eo=R.Eo.mean(), We=R.We.mean(), Mo=t.Mo.iloc[0], regime=regime_clift(R.Re.mean(), R.Eo.mean()),
+    F_archimede_uN=R.F_archimede_uN.mean(), F_trainee_mesuree_uN=R.F_trainee_mes_uN.mean(),
+    F_trainee_modele_uN=R.F_trainee_modele_uN.mean(), F_laterale_uN=R.F_laterale_uN.mean(),
+    Cd_mesure=R.Cd_mes.median(), Cd_tomiyama=R.Cd_tomiyama.mean(),
+    modeles_vitesse_m_s=modeles, part_images_detection=float((t.source == "détection").mean()),
+)
+json.dump(bilan, open(os.path.join(DOSSIER, "bilan.json"), "w"), indent=2, ensure_ascii=False, default=float)
+print(f"   Re ≈ {bilan['Re']:.0f}, Eo ≈ {bilan['Eo']:.2f}, We ≈ {bilan['We']:.1f}  -> régime {bilan['regime']}")
+print(f"   Archimède ≈ {bilan['F_archimede_uN']:.0f} µN ; traînée mesurée ≈ {bilan['F_trainee_mesuree_uN']:.0f} µN ; "
+      f"C_D mesuré ≈ {bilan['Cd_mesure']:.2f} (Tomiyama : {bilan['Cd_tomiyama']:.2f})")
+valides = {k: v for k, v in modeles.items() if not (k in ("stokes", "hadamard") and bilan["Re"] > 2)}
+print(f"   Vitesse mesurée {U_ms:.3f} m/s ; modèles [m/s] : " + ", ".join(f"{k} {v:.3f}" for k, v in valides.items()))
+
+# ------------------------------------------------------------
+# ÉTAPE 7 – FIGURES, CONTRÔLE VISUEL, SÉQUENCE D'IMAGES
+# ------------------------------------------------------------
+print("ÉTAPE 7 – Figures et contrôle visuel…")
+u = "échelle mesurée" if not echelle_estimee else "échelle ESTIMÉE"
+tm = t.t_ms
+fig, ax = plt.subplots(2, 3, figsize=(17, 9))
+ax[0, 0].plot(t.x_bary, t.y_bary, "o-", ms=2, label="barycentre")
+ax[0, 0].plot(t.x_centre, t.y_centre, "s--", ms=2, alpha=.6, label="centre (boîte)")
+ax[0, 0].invert_yaxis(); ax[0, 0].axis("equal")
+ax[0, 0].set(title="Trajectoire (pixels image)", xlabel="x [px]", ylabel="y [px]"); ax[0, 0].legend()
+ax[0, 1].plot(tm, t.vy_barycentre_seul_px_s, color="lightgray", lw=.8, label="verticale, barycentre seul")
+ax[0, 1].plot(tm, t.vy_px_s, label="verticale (montée)")
+ax[0, 1].plot(tm, t.vx_px_s, label="horizontale")
+ax[0, 1].axhline(U_px, color="k", ls="--", lw=1, label=f"montée libre : {U_px:.0f} px/s")
+ax[0, 1].fill_between(tm, 0, U_px * 1.3, where=t.montee_libre, color="green", alpha=.08)
+ax[0, 1].set(title="Vitesse du barycentre", xlabel="temps [ms]", ylabel="[px/s]"); ax[0, 1].legend(fontsize=8)
+ax2 = ax[0, 1].twinx(); ax2.set_ylim(np.array(ax[0, 1].get_ylim()) * echelle * 1e-3); ax2.set_ylabel(f"[m/s] ({u})")
+ax[0, 2].plot(tm, t.ay_px_s2 * echelle * 1e-3 / G)
+ax[0, 2].set(title="Accélération verticale / g", xlabel="temps [ms]", ylabel="a / g")
+ax[1, 0].plot(tm, t.rapport_axes, label="grand axe / petit axe")
+ax[1, 0].plot(tm, t.d_eq_px / t.d_eq_px.median(), label="diamètre équivalent (relatif)")
+ax[1, 0].set(title="Forme", xlabel="temps [ms]"); ax[1, 0].legend(fontsize=8)
+ax[1, 1].plot(tm, t.ecart_centre_bary_px)
+ax[1, 1].set(title="Écart centre ↔ barycentre", xlabel="temps [ms]", ylabel="[px]")
+for col, lab in (("F_archimede_uN", "Archimède"), ("F_trainee_mes_uN", "Traînée mesurée (bilan)"),
+                 ("F_trainee_modele_uN", "Traînée modèle (Tomiyama)"), ("F_inertie_uN", "Inertie (masse + masse ajoutée)"),
+                 ("F_laterale_uN", "Force latérale")):
+    ax[1, 2].plot(tm, t[col], label=lab)
+ax[1, 2].fill_between(tm, *ax[1, 2].get_ylim(), where=~t.montee_libre, color="gray", alpha=.12, lw=0)
+ax[1, 2].set(title=f"Forces [µN] – {u} (zone grise : bulle encore accrochée)", xlabel="temps [ms]")
+ax[1, 2].legend(fontsize=7)
 for a in ax.flat:
     a.grid(alpha=.3)
-for a in (ax[0, 1], ax[0, 2], ax[1, 0], ax[1, 1]):
-    for sp in seps: a.axvline(sp, color="gray", ls=":")                 # pointillés = changement de méthode de contour
-plt.tight_layout(); plt.savefig(os.path.join(SORTIE, "analyse_bulle.png"), dpi=160); plt.show()
+fig.suptitle(f"{EXPERIENCE} – bulle {num} – images {IMAGE0} à {max(masques)} – liquide : {liq['nom']}", fontsize=13)
+fig.tight_layout()
+montrer(fig, os.path.join(nom_bulle, "analyse_bulle.png"))
+
+# Planche de contrôle (12 images réparties) + vidéo + séquence complète
+lignes = t.set_index("image")
+ids = np.unique(np.linspace(IMAGE0, max(masques), 12).astype(int))
+ids = [min(masques, key=lambda k: abs(k - i)) for i in ids]
+vig = [vignette(film, n, masques[n][0], lignes.loc[n], titre=f"image {n}  t={lignes.loc[n].t_ms:.1f} ms") for n in ids]
+cv2.imwrite(os.path.join(DOSSIER, "controle_contours.png"), planche(vig))
+taille = 480
+video = cv2.VideoWriter(os.path.join(DOSSIER, "controle_contours.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 20, (taille, taille))
+if ENREGISTRER_SEQUENCE:
+    os.makedirs(os.path.join(DOSSIER, "sequence"), exist_ok=True)
+for n, (M, info) in masques.items():
+    v = vignette(film, n, M, lignes.loc[n], titre=f"image {n}  t={lignes.loc[n].t_ms:.1f} ms")
+    v = cv2.resize(v, (taille, taille))
+    video.write(v)
+    if ENREGISTRER_SEQUENCE:
+        cv2.imwrite(os.path.join(DOSSIER, "sequence", f"image_{n:04d}.png"), v)
+video.release()
 
 # ------------------------------------------------------------
-# 8) CONTRÔLE VISUEL : planche de contours + vidéo zoomée
+# ÉTAPE 8 – STATISTIQUES SUR TOUTES LES BULLES (détachement + montée)
 # ------------------------------------------------------------
-def vignette(n, z=3, h=75):
-    M = masques[n]; cy, cx = ndi.center_of_mass(M); x1, y1 = int(cx) - h, int(cy) - h
-    roi = lire(n)[y1:y1 + 2 * h, x1:x1 + 2 * h]
-    g = (255 * (roi / np.percentile(roi, 99.5)).clip(0, 1)).astype(np.uint8)
-    c = cv2.cvtColor(cv2.resize(g, None, fx=z, fy=z, interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2BGR)
-    for cc in measure.find_contours(np.pad(M[y1:y1 + 2 * h, x1:x1 + 2 * h], 1).astype(float), .5):
-        cv2.polylines(c, [((cc[:, ::-1] - .5) * z).astype(np.int32)], True, (0, 0, 255), 1)
-    row = t[t.image == n].iloc[0]
-    cv2.drawMarker(c, (int((row.x_bary - x1) * z), int((row.y_bary - y1) * z)), (0, 255, 0), cv2.MARKER_CROSS, 14, 2)   # barycentre (vert)
-    cv2.drawMarker(c, (int((row.x_centre - x1) * z), int((row.y_centre - y1) * z)), (255, 160, 0), cv2.MARKER_DIAMOND, 10, 2)  # centre (bleu)
-    cv2.putText(c, f"image {n}  t={row.t_s*1000:.1f} ms", (6, 22), 0, .6, (0, 255, 255), 2)
-    return c
+print("ÉTAPE 8 – Statistiques sur toutes les bulles du catalogue…")
+stats = []
+for b, g in points.groupby("bulle"):
+    g = g.reset_index(drop=True)
+    tt = g.image.values / FPS
+    dans_huile = E["liquide_haut"] is not None and g.y.max() < E["interface_y"]
+    nee_buse = E["y_buse"] is not None and g.y.iloc[0] > E["y_buse"] - 20
+    lq = LIQUIDES[E["liquide_haut"]] if dans_huile else liq
+    # détachement : première image où la bulle a quitté la buse (barycentre monté de plus d'un demi-diamètre)
+    i_det = None
+    if nee_buse:
+        dmoy = 2 * np.sqrt(g.aire_px2.median() / np.pi)
+        haut = np.nonzero(g.y.values < g.y.iloc[0] - 0.5 * dmoy)[0]
+        i_det = int(haut[0]) if len(haut) else None
+    # vitesse de montée : régression linéaire sur la partie après le détachement (et loin de l'interface)
+    sel = np.ones(len(g), bool)
+    if i_det is not None:
+        sel[:i_det + int(0.01 * FPS)] = False
+    if E["liquide_haut"] is not None and not dans_huile:
+        sel &= g.y.values > E["interface_y"] + 30
+    U, r2 = np.nan, np.nan
+    if sel.sum() > 10:
+        pf = np.polyfit(tt[sel], g.y.values[sel], 1)
+        U = -pf[0]
+        res = g.y.values[sel] - np.polyval(pf, tt[sel])
+        r2 = 1 - res.var() / max(g.y.values[sel].var(), 1e-9)       # 1 = montée parfaitement régulière
+    stats.append(dict(bulle=b, milieu="huile" if dans_huile else "eau", nee_a_la_buse=nee_buse,
+                      image_detachement=int(g.image[i_det]) if i_det is not None else None,
+                      duree_croissance_ms=(g.image[i_det] - g.image[0]) / FPS * 1000 if i_det is not None else np.nan,
+                      d_eq_px=2 * np.sqrt(g.aire_px2[sel].median() / np.pi) if sel.any() else np.nan,
+                      vitesse_px_s=U, n_points=int(sel.sum()), r2=r2,
+                      fiable=bool(sel.sum() >= 30 and r2 >= 0.97 and U > 0)))
+stats = pd.DataFrame(stats)
+det = stats.dropna(subset=["image_detachement"]).sort_values("image_detachement")
+periode_ms = np.diff(det.image_detachement.values) / FPS * 1000
+eau = stats[(stats.milieu == "eau") & stats.fiable]
+if len(periode_ms):
+    print(f"   Détachement : une bulle toutes les {periode_ms.mean():.0f} ± {periode_ms.std():.0f} ms "
+          f"(fréquence ≈ {1000 / periode_ms.mean():.1f} Hz, sur {len(periode_ms)} intervalles)")
+print(f"   Vitesse de montée dans l'eau (toutes bulles) : {eau.vitesse_px_s.mean():.0f} ± {eau.vitesse_px_s.std():.0f} px/s "
+      f"sur {len(eau)} bulles ; diamètre équivalent {eau.d_eq_px.mean():.1f} ± {eau.d_eq_px.std():.1f} px")
+stats.round(3).to_csv(os.path.join(SORTIE, "statistiques_bulles.csv"), index=False)
+bilan_global = dict(n_bulles=len(stats), periode_detachement_ms=periode_ms.tolist(),
+                    vitesse_eau_moy_px_s=eau.vitesse_px_s.mean(), vitesse_eau_ecart_px_s=eau.vitesse_px_s.std(),
+                    d_eq_eau_moy_px=eau.d_eq_px.mean(), echelle_utilisee_mm_par_px=echelle)
+if len(periode_ms):
+    V_m3 = np.pi / 6 * (eau.d_eq_px.mean() * echelle * 1e-3) ** 3
+    bilan_global["debit_air_mL_min"] = V_m3 / (periode_ms.mean() * 1e-3) * 1e6 * 60     # Q = V × f
+json.dump(bilan_global, open(os.path.join(SORTIE, "statistiques_bilan.json"), "w"), indent=2, default=float)
 
-ids = np.linspace(IMAGE0, IMAGE_FIN, 12).astype(int)
-v = [vignette(n) for n in ids]
-planche = np.vstack([np.hstack(v[i:i + 4]) for i in (0, 4, 8)])
-cv2.imwrite(os.path.join(SORTIE, "controle_contours.png"), planche)
+huile = stats[(stats.milieu == "huile") & (stats.n_points >= 15) & (stats.vitesse_px_s > 0) & (stats.r2 >= 0.8)]
+if E["liquide_haut"] and len(huile) and len(eau):
+    # Même bulle de part et d'autre de l'interface : on garde le diamètre mesuré dans l'eau (bulle entière visible)
+    lh = LIQUIDES[E["liquide_haut"]]
+    d_m = eau.d_eq_px.mean() * echelle * 1e-3
+    U_h = huile.vitesse_px_s.median() * echelle * 1e-3
+    mod_h = vitesse_terminale_modeles(d_m, lh)
+    Re_h = lh["rho"] * U_h * d_m / lh["mu"]
+    bilan_global.update(vitesse_huile_mediane_px_s=huile.vitesse_px_s.median(), vitesse_huile_m_s=U_h,
+                        Re_huile=Re_h, Eo_huile=(lh["rho"] - RHO_AIR) * G * d_m ** 2 / lh["sigma"],
+                        modeles_huile_m_s=mod_h, rapport_vitesse_eau_sur_huile=eau.vitesse_px_s.mean() / huile.vitesse_px_s.median())
+    print(f"   Dans l'huile ({len(huile)} morceaux de trajectoire, détection partielle) : {huile.vitesse_px_s.median():.0f} px/s "
+          f"≈ {U_h:.3f} m/s, Re ≈ {Re_h:.0f} ; modèles : Hadamard {mod_h['hadamard']:.2f} m/s (hors domaine si Re > 1), "
+          f"Tomiyama {mod_h['tomiyama_contamine']:.3f} m/s")
+    json.dump(bilan_global, open(os.path.join(SORTIE, "statistiques_bilan.json"), "w"), indent=2, default=float)
 
-taille = vignette(IMAGE0).shape[1::-1]
-out = cv2.VideoWriter(os.path.join(SORTIE, "controle_contours.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 15, taille)
-for n in masques: out.write(vignette(n))
-out.release()
-plt.figure(figsize=(16, 12)); plt.imshow(planche[:, :, ::-1]); plt.axis("off"); plt.show()
+# Planche « traversée de l'interface » : ce qui se passe après le contact de la bulle suivie
+if E["liquide_haut"] is not None and any(info.get("interface") for _, info in masques.values()):
+    n_c = max(masques)
+    xc = int(t.x_bary.iloc[-1])
+    yi = E["interface_y"]
+    vv = []
+    for n in range(n_c - 10, min(n_c + 150, film.n_images) + 1, 10):
+        im = film.brute(n)[max(yi - 230, 0):yi + 80, max(xc - 120, 0):xc + 120]
+        g = (255 * (im / np.percentile(im, 99.5)).clip(0, 1)).astype(np.uint8)
+        g = cv2.cvtColor(cv2.resize(g, None, fx=1.5, fy=1.5), cv2.COLOR_GRAY2BGR)
+        cv2.putText(g, f"{(n - n_c) / FPS * 1000:+.0f} ms", (8, 40), 0, 1.3, (0, 255, 255), 3)
+        vv.append(g)
+    cv2.imwrite(os.path.join(DOSSIER, "traversee_interface.png"), planche(vv, ncol=8))
+
+fig, ax = plt.subplots(1, 3, figsize=(16, 4.5))
+ax[0].bar(eau.bulle.astype(str), eau.vitesse_px_s, color="tab:blue")
+ax[0].axhline(eau.vitesse_px_s.mean(), color="k", ls="--")
+ax[0].set(title="Vitesse de montée de chaque bulle (eau)", xlabel="bulle n°", ylabel="[px/s]")
+ax[1].bar(eau.bulle.astype(str), eau.d_eq_px, color="tab:orange")
+ax[1].set(title="Diamètre équivalent", xlabel="bulle n°", ylabel="[px]")
+if len(periode_ms):
+    ax[2].plot(range(1, len(periode_ms) + 1), periode_ms, "o-")
+    ax[2].set(title=f"Temps entre deux détachements (moy. {periode_ms.mean():.0f} ms)", xlabel="intervalle n°", ylabel="[ms]")
+else:
+    ax[2].axis("off")
+for a in ax:
+    a.grid(alpha=.3)
+fig.tight_layout()
+montrer(fig, "statistiques_bulles.png")
 print("Résultats enregistrés dans :", os.path.abspath(SORTIE))

@@ -1,0 +1,26 @@
+{
+  "n_bulles": 11,
+  "periode_detachement_ms": [
+    78.0,
+    73.5,
+    79.5,
+    74.5
+  ],
+  "vitesse_eau_moy_px_s": 2047.961318401249,
+  "vitesse_eau_ecart_px_s": 258.5872263655879,
+  "d_eq_eau_moy_px": 69.55124479781087,
+  "echelle_utilisee_mm_par_px": 0.12359191901590223,
+  "debit_air_mL_min": 261.26642208322454,
+  "vitesse_huile_mediane_px_s": 1497.0592994093206,
+  "vitesse_huile_m_s": 0.1850244316946001,
+  "Re_huile": 18.1312987181967,
+  "Eo_huile": 20.63155759564717,
+  "modeles_huile_m_s": {
+    "stokes": 0.4584790576810482,
+    "hadamard": 0.6877185865215724,
+    "mendelson": 0.22433680109034645,
+    "tomiyama_pur": 0.22421311820180911,
+    "tomiyama_contamine": 0.20898127585144968
+  },
+  "rapport_vitesse_eau_sur_huile": 1.3679894438445372
+}

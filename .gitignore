@@ -8,3 +8,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Résultats lourds régénérables (≈ 90 Mo par bulle) : séquences d'images et vidéos
+2. Code/resultats/*/*/sequence/
+2. Code/resultats/**/*.mp4
