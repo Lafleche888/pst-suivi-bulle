@@ -30,8 +30,18 @@ Projet Scientifique Transversal (CentraleSupélec, 2026-2027). Nous étudions le
 Python 3.9 ou plus récent :
 
 ```bash
-pip install numpy opencv-python scikit-image scipy matplotlib pandas
+pip install -r requirements.txt
 ```
+
+### Tests (sans les films)
+
+Les films bruts ne sont pas dans le dépôt. Pour vérifier le code quand même, `2. Code/tests/` fabrique de petits films **synthétiques** (bulle elliptique qui monte à vitesse connue) et contrôle la détection, le catalogue, le contour, le barycentre, la vitesse et les forces. Depuis la racine du dépôt :
+
+```bash
+pytest        # ≈ 5 s
+```
+
+Biais connus mesurés par ces tests : le masque de détection (catalogue, statistiques) déborde d'environ 1,8 px autour de la bulle ; le contour précis d'environ 0,6 px sur le rayon.
 
 ## Utilisation
 
