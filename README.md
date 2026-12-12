@@ -16,6 +16,7 @@ Projet Scientifique Transversal (CentraleSupélec, 2026-2027). Nous étudions le
 |---|---|
 | `2. Code/suivi_bulle.py` | **Script principal** (étapes 1 à 8) : choix de la bulle, suivi, vitesse, forces, figures, statistiques |
 | `2. Code/outils_bulles.py` | Bibliothèque de fonctions commentées : lecture des films, fond, détection, catalogue, contour, vitesse, physique |
+| `2. Code/etalonnage_reglette.py` | Étalonnage : échelle `mm_par_px` et effet loupe `gx` à partir d'une réglette filmée (voir Calibration) |
 | `2. Code/vitesse_fluide.py` | Vitesse du liquide autour de la bulle par flux optique, prévu pour le TP4 avec colorant |
 | `2. Code/resultats/<EXPERIENCE>/` | Résultats par expérience (voir ci-dessous) |
 | `2. Code/resultats/archive_TP2_novembre/` | Anciens résultats du TP2 (novembre), gardés comme référence |
@@ -101,11 +102,36 @@ Statistiques du TP3 :
 
 L'échelle actuelle est estimée en ajustant la vitesse mesurée sur un modèle, ce qui rend la comparaison mesure / modèle **circulaire**. Pour la mesurer :
 
-1. Filmer une **réglette** dans le plan de la bulle et renseigner `mm_par_px` dans `EXPERIENCES`.
+1. Filmer une **réglette** dans le plan de la bulle et renseigner `mm_par_px` dans `EXPERIENCES`, avec l'outil `etalonnage_reglette.py` (protocole ci-dessous).
 2. À défaut, utiliser des repères dont on connaît la taille :
    - la bouteille du TP3 mesure environ 625 px de large à y = 800 ;
    - le tube d'injection mesure environ 30 px.
 3. **Réfraction** : une paroi courbe remplie d'eau grossit l'image horizontalement. Le paramètre `gx` (1 par défaut) corrige les tailles horizontales. Il se mesure en comparant la réglette filmée dans l'eau et dans l'air.
+
+### Protocole de la réglette
+
+**Matériel** : réglette transparente ou fine graduée au **millimètre** (bien contrastée sous le rétroéclairage), la même bouteille, la caméra rapide.
+
+**Règle d'or** : ne toucher à rien entre le film de bulles et la réglette (position de la caméra, zoom, mise au point, résolution, recadrage). Si un seul réglage change, l'échelle ne vaut plus pour le film. Les films TP2 et TP3 déjà tournés ne peuvent donc être étalonnés que si le montage est remis exactement à l'identique ; sinon, voir « Sans réglette » plus bas.
+
+1. **Placer la réglette dans le plan de la bulle** : à la verticale de la buse, à la même distance de la caméra que la bulle. Une erreur de profondeur de 1 cm change l'échelle d'environ 1 cm / (distance caméra-bulle), soit ≈ 2 % à 50 cm.
+2. Filmer quelques images (une seule suffit) dans quatre positions :
+   | prise | bouteille | réglette | sert à |
+   |---|---|---|---|
+   | `eau_verticale` | pleine d'eau | verticale | **`mm_par_px`** (échelle verticale) |
+   | `eau_horizontale` | pleine d'eau | horizontale, même hauteur que la bulle | **`gx`** (effet loupe de la paroi courbe) |
+   | `air_verticale` | vide | verticale | contrôle |
+   | `air_horizontale` | vide | horizontale | contrôle : sans liquide, gx ≈ 1 |
+   Pour le TP3, refaire `eau_verticale` / `eau_horizontale` dans l'huile si l'on veut l'échelle au-dessus de l'interface.
+3. Pour chaque prise, lancer (une fenêtre s'ouvre : cliquer deux points le long des graduations) :
+   ```
+   python etalonnage_reglette.py "chemin/image.tif" eau_verticale --mm 50
+   ```
+   `--mm 50` (facultatif) indique que les deux points cliqués sont deux graduations distantes de 50 mm : le script compare alors cette mesure au clic avec la mesure par transformée de Fourier des graduations (précise au centième de pixel). Une figure de contrôle est écrite dans `resultats/etalonnage/`.
+4. Combiner : `python etalonnage_reglette.py --bilan` affiche les valeurs `mm_par_px` et `gx` à recopier dans `EXPERIENCES`, puis relancer `suivi_bulle.py`.
+
+**Sans réglette** (montage démonté) : mesurer au pied à coulisse un objet visible dans le film, situé dans le plan de la bulle (diamètre extérieur du tube d'injection, par exemple), puis cliquer ses deux bords sur une image du film :
+`python etalonnage_reglette.py "image_du_film.tif" tube --mm 6.0 --clic-seul`. Précision ≈ 2 px / taille de l'objet en px (≈ 7 % pour un tube de 30 px), donc moins bonne qu'une réglette, mais indépendante du modèle de vitesse. Attention : une largeur mesurée dans l'eau contient l'effet loupe (elle donne mm_par_px / gx) ; préférer une longueur **verticale** connue, ou mesurer gx à part.
 
 ## Limites
 
